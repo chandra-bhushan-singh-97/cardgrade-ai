@@ -1,0 +1,29 @@
+# Node.js
+node_modules/
+.next/
+out/
+dist/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Uploaded images and datasets
+backend/uploads/
+uploads/
+dataset/
+
+# macOS
+.DS_Store
