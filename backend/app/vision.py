@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import re
 import cv2
 import numpy as np
@@ -233,6 +234,24 @@ def identify_card(front_ocr: dict, back_ocr: dict, mode: str) -> dict:
     elif "POKEMON" in upper or "POKÉMON" in upper:
         set_candidate = "Pokémon"
 
+    ocr_blocks = front_ocr.get("text_blocks", []) + back_ocr.get("text_blocks", [])
+    def suggestion_confidence(value):
+        if not value:
+            return None
+        normalized_value = re.sub(r"[^a-z0-9]", "", str(value).casefold())
+        candidates = []
+        for block in ocr_blocks:
+            normalized_block = re.sub(r"[^a-z0-9]", "", str(block.get("text", "")).casefold())
+            if normalized_value and normalized_value in normalized_block:
+                candidates.append(float(block.get("confidence", 0)))
+        return max(candidates) if candidates else None
+
+    suggestion_confidences = {
+        "card_name": suggestion_confidence(detected_name),
+        "set_name": suggestion_confidence(set_candidate),
+        "card_number": suggestion_confidence(number_match.group(1) if number_match else None),
+    }
+
     slab_label = front_ocr.get("slab_label") or back_ocr.get("slab_label") or {}
     if mode == "slabbed" and slab_label.get("grading_company"):
         grading_company = slab_label["grading_company"]
@@ -243,6 +262,7 @@ def identify_card(front_ocr: dict, back_ocr: dict, mode: str) -> dict:
         "suggested_year": int(year_match.group(1)) if year_match else None,
         "suggested_set_or_manufacturer": set_candidate,
         "suggested_card_number": number_match.group(1) if number_match else None,
+        "suggestion_confidence": suggestion_confidences,
         "grading_company_text": (slab_label.get("grading_company") or grading_company) if mode == "slabbed" else None,
         "certification_number_text": (slab_label.get("certification_number") or (cert_match.group(1) if cert_match else None)) if mode == "slabbed" else None,
         "slab_label_detection_status": slab_label.get("detection_status", "not_detected") if mode == "slabbed" else None,
@@ -267,6 +287,11 @@ def inspect_image(path: str) -> dict:
     if image is None:
         raise ValueError("Image could not be decoded")
     h, w = image.shape[:2]
+    min_width = int(os.getenv("CARD_QUALITY_MIN_WIDTH", "700"))
+    min_height = int(os.getenv("CARD_QUALITY_MIN_HEIGHT", "700"))
+    min_blur = float(os.getenv("CARD_QUALITY_MIN_BLUR", "60"))
+    min_brightness = float(os.getenv("CARD_QUALITY_MIN_BRIGHTNESS", "45"))
+    max_brightness = float(os.getenv("CARD_QUALITY_MAX_BRIGHTNESS", "225"))
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     blur_score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     brightness = float(np.mean(gray))
@@ -274,25 +299,43 @@ def inspect_image(path: str) -> dict:
     contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     largest = max(contours, key=cv2.contourArea) if contours else None
     quad_found = False
+    boundary_box = None
+    card_cropped = False
     if largest is not None:
         peri = cv2.arcLength(largest, True)
         approx = cv2.approxPolyDP(largest, 0.02 * peri, True)
         quad_found = len(approx) == 4 and cv2.contourArea(largest) > (w * h * 0.15)
+        x, y, box_w, box_h = cv2.boundingRect(largest)
+        boundary_box = {"x": x, "y": y, "width": box_w, "height": box_h}
+        edge_margin = float(os.getenv("CARD_QUALITY_EDGE_MARGIN_RATIO", "0.01"))
+        card_cropped = (
+            x <= w * edge_margin or y <= h * edge_margin
+            or x + box_w >= w * (1 - edge_margin)
+            or y + box_h >= h * (1 - edge_margin)
+        )
     warnings = []
-    if min(w, h) < 700:
+    if w < min_width or h < min_height:
         warnings.append("Low resolution: use a closer, higher-resolution capture.")
-    if blur_score < 60:
+    if blur_score < min_blur:
         warnings.append("Image may be blurry; retake with the phone held steady.")
-    if brightness < 45:
+    if brightness < min_brightness:
         warnings.append("Image may be too dark.")
-    if brightness > 225:
+    if brightness > max_brightness:
         warnings.append("Image may be overexposed.")
+    contrast = float(np.std(gray))
+    if contrast < float(os.getenv("CARD_QUALITY_MIN_CONTRAST", "18")):
+        warnings.append("Image has low contrast; avoid reflections and use even lighting.")
+    if card_cropped:
+        warnings.append("Card may be cropped by the image edge; include all four edges.")
     if not quad_found:
         warnings.append("Card boundary was not confidently detected; keep all four edges visible.")
     return {
         "width": w, "height": h, "blur_score": round(blur_score, 2),
         "mean_brightness": round(brightness, 2),
+        "contrast_score": round(contrast, 2),
         "card_quad_detected": quad_found,
+        "card_boundary_box": boundary_box,
+        "card_cropped": card_cropped,
         "warnings": warnings,
         "capture_quality": "good" if not warnings else "retake_recommended"
     }
