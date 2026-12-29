@@ -1,6 +1,7 @@
 from pathlib import Path
 from uuid import uuid4
 import shutil
+import cv2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 from sqlalchemy import inspect, text
@@ -9,6 +10,7 @@ from app.models import Base, Inspection
 from app.db import engine
 from app.schemas import InspectionOut
 from app.vision import inspect_image, extract_ocr, identify_card
+from app.risk_assessment import assess_card_risk, assess_image_quality, assess_marketplace
 
 router = APIRouter()
 UPLOAD_DIR = Path("uploads")
@@ -75,28 +77,42 @@ async def create_inspection(
         front_ocr = extract_ocr(front_image, slabbed=inspection_mode == "slabbed")
         back_ocr = extract_ocr(back_image, slabbed=inspection_mode == "slabbed")
         identification = identify_card(front_ocr, back_ocr, inspection_mode)
+        image_quality = assess_image_quality(
+            front_quality, back_quality, front_ocr=front_ocr, back_ocr=back_ocr,
+        )
+        if image_quality["status"] == "RECAPTURE_REQUIRED":
+            marketplace = {"status": "pending", "reason": "Marketplace lookup was skipped until usable images are available.", "listings": [], "findings": []}
+        else:
+            marketplace = assess_marketplace(
+                identification, card_name=card_name, set_name=set_name, card_number=card_number,
+                front_image_bytes=cv2.imencode(".jpg", front_image)[1].tobytes(),
+            )
+        risk_assessment = assess_card_risk(
+            image_quality, identification, marketplace,
+            card_name=card_name, set_name=set_name, card_number=card_number,
+        )
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
         raise
 
-    warnings = front_quality["warnings"] + back_quality["warnings"]
     record = Inspection(
         public_id=public_id, category=category, inspection_mode=inspection_mode, card_name=card_name,
         set_name=set_name, card_number=card_number,
         front_image_path=str(front_path), back_image_path=str(back_path),
-        status="needs_capture_review" if warnings else "awaiting_authenticity_review",
-        risk_level="not_assessed", risk_score=None,
+        status="needs_capture_review" if risk_assessment["status"] == "RECAPTURE_REQUIRED" else "awaiting_authenticity_review",
+        risk_level=risk_assessment["status"], risk_score=risk_assessment["risk_score"],
         quality_report={
             "front": front_quality,
             "back": back_quality,
             "identification": identification,
-            "ocr": {"front": front_ocr, "back": back_ocr}
+            "ocr": {"front": front_ocr, "back": back_ocr},
+            "risk_assessment": risk_assessment,
         },
         findings=[],
         limitations=[
-            "This MVP performs capture-quality checks and OCR-based card identification suggestions.",
+            "This MVP performs capture-quality checks, OCR-based identification suggestions and evidence-based risk screening.",
             "Inspection mode records whether the card is raw or slabbed; it does not authenticate the card or slab.",
-            "OCR suggestions are not verified card identification; no reference matching or counterfeit classifier is enabled yet.",
+            "OCR suggestions and marketplace references are not verified card identification and do not prove authenticity.",
             "A clean image is not evidence that a card is authentic."
         ],
     )
