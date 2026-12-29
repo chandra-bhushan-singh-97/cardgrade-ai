@@ -72,8 +72,8 @@ async def create_inspection(
         back_image = __import__("cv2").imread(str(back_path))
         if front_image is None or back_image is None:
             raise ValueError("One of the uploaded images could not be decoded.")
-        front_ocr = extract_ocr(front_image)
-        back_ocr = extract_ocr(back_image)
+        front_ocr = extract_ocr(front_image, slabbed=inspection_mode == "slabbed")
+        back_ocr = extract_ocr(back_image, slabbed=inspection_mode == "slabbed")
         identification = identify_card(front_ocr, back_ocr, inspection_mode)
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
